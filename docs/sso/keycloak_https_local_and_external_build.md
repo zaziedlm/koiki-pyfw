@@ -209,7 +209,9 @@ Windows の Docker Desktop 上で、`prod` 構成を別の Compose プロジェ�
 
 ## 7. KOIKI 側も HTTPS にする場合
 
-外部 IdP が HTTPS の redirect URI／ACS を求める場合や、Secure Cookie、SAML のクロスサイト POST、HTTPS 画面からの API 呼び出しを確認するときは、画面と API を HTTPS で公開する。以下は追加構成の例で、既存の unified Compose にこのプロキシ設定は含まれていない。
+外部 IdP が HTTPS の redirect URI／ACS を求める場合や、Secure Cookie、SAML のクロスサイト POST、HTTPS 画面からの API 呼び出しを確認するときは、画面と API を HTTPS で公開する。ローカルではリバースプロキシ、AWS では ALB で TLS を終端できる。ローカルのプロキシは、ALB 配下と同様に公開 URL とコンテナ内部の接続先が異なる状態を再現するために使う。既存の unified Compose に以下のプロキシ設定は含まれていない。
+
+### ローカルで TLS 終端を再現する
 
 1. 例えば `https://app.koiki.test` と `https://api.koiki.test` を決め、ホスト上でプロキシへ名前解決できるようにする。両方を SAN に含む mkcert 証明書を発行し、ローカルのリバースプロキシで TLS を終端する。画面を frontend の 3000、API を FastAPI の 8000 に転送する。プロキシで公開ホストと HTTPS スキームを正しく伝え、指定したプロキシからの転送ヘッダーだけをアプリで信頼する。
 2. OIDC は `https://app.koiki.test/sso/callback` を Keycloak の有効な Redirect URI とアプリの `SSO_DEFAULT_REDIRECT_URI`、`SSO_ALLOWED_REDIRECT_URIS` に登録する。IdP の公開 URL を維持する場合、OIDC Issuer はそのまま使う。
@@ -217,6 +219,28 @@ Windows の Docker Desktop 上で、`prod` 構成を別の Compose プロジェ�
 4. フロントエンドでビルドに使う `frontend/.env.docker` の `NEXT_PUBLIC_API_URL` を公開 API の HTTPS URL に設定し、環境変数の上書きも確認する。FastAPI の `BACKEND_CORS_ORIGINS` に HTTPS の画面 Origin を設定し、Next.js を再ビルドする。ブラウザで HTTPS コールバックと ACS の POST が成功すること、Mixed Content がないこと、使用する Cookie の Secure／SameSite と CSRF 処理が想定どおりであることを確認する。
 
 既存 HTTP 版 Keycloak の前にプロキシを置いて HTTPS 化する方法もある。Keycloak の公開 hostname を HTTPS の完全な URL に設定し、プロキシが転送ヘッダーを上書きし、Keycloak に対応する `KC_PROXY_HEADERS` を設定する。プロキシから Keycloak を HTTP にする方式では `KC_HTTP_ENABLED=true` が必要で、その HTTP ポートはプロキシが到達できる範囲に限定する。FastAPI が TLS 検証付きで IdP に到達することも対象なら、FastAPI の Token・JWKS・メタデータ取得を信頼済み HTTPS プロキシ経由にするか、Keycloak まで TLS を再暗号化する。 [Keycloak のリバースプロキシ設定](https://www.keycloak.org/server/reverseproxy)
+
+### AWS の ALB で TLS を終端する場合
+
+以下はインターネット向け ALB とプライベートサブネットの ECS タスクを使う構成例。ALB の受信 HTTPS と、FastAPI 等が外部 IdP に開始する HTTPS は独立した経路なので、接続元・接続先ごとに確認する。
+
+| 通信経路 | 配置・設定 |
+| --- | --- |
+| ブラウザ → KOIKI | 公開 DNS を ALB に向け、HTTPS リスナーの TCP 443 に公開名をカバーする ACM 証明書を設定する。OIDC の redirect URI と SAML の ACS／SLS には最初から公開 HTTPS URL を登録する。SAML の POST は登録済みの HTTPS ACS に直接到達させる。 [ALB リスナー](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/load-balancer-listeners.html) |
+| ALB → Next.js／FastAPI | VPC 内部の HTTP でよい要件なら、例として `3000`／`8000` の HTTP ターゲットグループへ転送する。ターゲットのセキュリティグループでは ALB のセキュリティグループから必要な転送先・ヘルスチェックポートを許可する。Next.js から FastAPI に内部接続する場合は、その経路にも別途許可が必要。 [ALB のセキュリティグループ](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/load-balancer-update-security-groups.html) |
+| ブラウザ → 外部 IdP | OIDC の認可画面と SAML の SSO／SLO は、ブラウザから外部 IdP の公開 HTTPS URL に到達する。SAML の通常のブラウザ経由の POST は KOIKI の公開 ACS に戻る。 |
+| FastAPI → 外部 IdP | OIDC の Token・JWKS、動的取得を使う場合の SAML メタデータなど、サーバーが実際に呼ぶホストを洗い出す。直接接続なら呼び出し元タスクのセキュリティグループで必要な宛先への TCP 443 を許可し、DNS 解決と外向きルートを確認する。プロキシ経由なら、タスクからプロキシへの接続ポートと、プロキシから IdP の TCP 443 の両方を確認する。 [ECS の外向き接続](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/networking-outbound.html) |
+
+ECS タスクから外部 IdP へ IPv4 で直接出る構成では、プライベートサブネットからパブリック NAT Gateway を経由するルートを用意する。IdP が接続元 IP を制限する場合は、実際にインターネットへ出る NAT Gateway やプロキシの公開 IP を確認し、複数の出口があればすべて登録する。FQDN 単位の送信制限が必要なら、セキュリティグループで表現できる IP／CIDR やプレフィックスリストと、FQDN を扱えるプロキシ等の役割を整理する。 [NAT Gateway](https://docs.aws.amazon.com/vpc/latest/userguide/vpc-nat-gateway.html) · [セキュリティグループのルール](https://docs.aws.amazon.com/vpc/latest/userguide/security-group-rules.html)
+
+ALB からタスクまで暗号化が必要な場合は、ターゲットグループも HTTPS にしてターゲット側に証明書を用意する。この方式で ALB はターゲット証明書の有効性を検証しないため、バックエンドの証明書検証まで要求される場合は別途方式を決める。外部 IdP に接続する際の証明書検証は、呼び出し元コンテナの信頼ストアで行う。ALB の ACM 証明書の設定とは独立しており、外部 IdP 接続では TLS 検証を有効にする。 [ALB ターゲットグループ](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/load-balancer-target-groups.html)
+
+**アプリの設定と受入確認**
+
+1. OIDC の公開 redirect URI と SAML の公開 ACS／SLS を、KOIKI の設定・公開メタデータ・IdP の登録値で照合する。OIDC の Issuer と SAML の IdP Entity ID は外部 IdP が提示する識別子を設定する。ブラウザ向けの `NEXT_PUBLIC_API_URL` と、Next.js サーバーが FastAPI を呼ぶ際の接続先を確認する。現行の SAML 用 Next.js API は `NEXT_PUBLIC_API_BASE_URL` を優先するため、OIDC と SAML の両方で意図した API に届くことを確認する。
+2. Uvicorn の `FORWARDED_ALLOW_IPS` を使う場合は、直前の信頼できるプロキシの IP または CIDR に絞る。ALB 経由で `X-Forwarded-Proto: https` が反映され、FastAPI の `request.url` が公開側の HTTPS・ホスト名・パスになることを確認する。現行の SAML 処理は ACS／SLS の受信 URL を `request.url` から組み立てるため、内部 HTTP と判断されると SAML の送信先検証に影響する。 [ALB の転送ヘッダー](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/x-forwarded-headers.html) · [KOIKI の SAML リクエスト処理](../../app/services/saml_service.py#L995)
+3. デプロイ先のタスクから IdP の DNS 解決、TCP 到達、TLS 証明書・ホスト名の検証、JWKS／メタデータ取得を確認する。OIDC の Token エンドポイントは実ログイン時の認可コード交換で確認する。IdP の障害を切り分ける際は、ALB 側のヘルスチェックとタスクからの外向き通信を別々に確認する。
+4. ステージングの公開 HTTPS URL で OIDC と SAML の実ログインを行い、ACS の POST、画面への復帰、認証済み API、Cookie の属性と CSRF を確認する。SAML SLO が要件にある場合は、公開 SLS への到達と KOIKI・IdP 両方のセッション終了まで確認する。ローカルのプロキシで公開 URL と転送ヘッダーの扱いを先に確認できる。AWS 側は実際の ALB とタスクのネットワークで確認する。
 
 ## 8. 外部 IdP／AWS 向けビルド
 
