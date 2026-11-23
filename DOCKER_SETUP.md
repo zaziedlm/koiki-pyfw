@@ -30,6 +30,8 @@ unified 構成（profiles: `dev` / `optimized` / `prod` / `prod-external`）を�
 - `prod`: 内蔵 Postgres ＋ Keycloak を含む本番相当
 - `prod-external`: 外部マネージド DB / 外部 IdP を想定（db/keycloak コンテナなし）
 
+unified の `dev`／`optimized`／`prod` では Keycloak を HTTPS で起動します。証明書の準備、OIDC／SAML の確認手順、外部向けイメージの CA の扱いは [Keycloak HTTPS 検証ガイド](docs/sso/keycloak_https_local_and_external_build.md)を参照してください。
+
 ### 外部 DB / IdP 利用時（prod-external）
 `.env.production` に以下を設定してください（例示）。
 ```

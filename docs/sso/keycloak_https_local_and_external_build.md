@@ -1,365 +1,231 @@
-# Keycloak HTTPS ローカル構成と AWS 向け build の整理
+# ローカル Keycloak で OIDC／SAML の HTTPS を検証する
 
-## 目的
+## 1. HTTPS を入れるタイミング
 
-このドキュメントは、以下を切り分けて整理するための手順書です。
+ローカルの HTTP 版では、realm・クライアント・テストユーザーを用意して、認証フローと属性マッピングを確認する。外部 IdP 接続に備え、Issuer や SAML の送信先が HTTPS で一致すること、アプリが IdP の証明書を検証できることを確認する段階で、HTTPS 版へ切り替える。HTTPS 必須のコールバック、Cookie、リバースプロキシまで再現する必要がある場合は、[KOIKI 側も HTTPS にする場合](#7-koiki-側も-https-にする場合)へ進む。
 
-- ローカル `Keycloak` コンテナを `HTTPS` で動かし、`OIDC` / `SAML` ログインを通す
-- 社内ネットワーク配下でも `Python` / `Node.js` の依存取得を含む Docker build を通す
-- `.\start-docker.ps1 unified-prod-external-build` で作る AWS 向けイメージには、ローカル Keycloak 用の `mkcert` CA を含めない
+| 検証範囲 | ブラウザから見える URL | FastAPI から IdP への接続 |
+| --- | --- | --- |
+| HTTP での初期確認 | Keycloak は `http://localhost:8090` | `http://keycloak:8080` |
+| このブランチの HTTPS 構成 | Keycloak は `https://localhost:8443`。KOIKI の画面は `http://localhost:3000`、API は `http://localhost:8000` | `https://keycloak:8443` |
+| コールバックを含む HTTPS 検証 | Keycloak・KOIKI 画面・公開 API をそれぞれ HTTPS で公開 | IdP への接続を HTTPS にし、KOIKI 側のプロキシから upstream まで暗号化するかは検証要件に合わせて決める |
 
-## 前提と profile の役割
+HTTP 版は [Keycloak を利用した SSO 開発環境](./keycloak_setup.md)を参照。Keycloak の realm の `Require SSL` は、Keycloak が受け付ける通信に関する設定。KOIKI のコールバック URL やブラウザの証明書信頼は個別に設定する。 [Keycloak Server Administration Guide](https://www.keycloak.org/docs/latest/server_admin/index.html#configuring-ssl-for-a-realm)
 
-- `.\start-docker.ps1 unified-prod-build`
-  - ローカル `Postgres` + ローカル `Keycloak` を使う
-  - ローカル `Keycloak` の HTTPS 証明書を app / frontend が信頼する必要がある
+## 2. このブランチで行った変更
 
-- `.\start-docker.ps1 unified-prod-external-build`
-  - AWS 向けイメージの build を想定
-  - `Keycloak` コンテナは使わない
-  - 外部 IdP は `HENNGE` を想定
-  - ローカル `Keycloak` 用の `mkcert` CA は不要
+| 箇所 | 実施内容 |
+| --- | --- |
+| Keycloak の起動 | [unified Compose](../../docker-compose.unified.yml) の Keycloak 26.3.5 を `start --import-realm` に変更。従来の `8090:8080` を `8443:8443` に切り替え、`KC_HTTP_ENABLED=false` と `KC_HOSTNAME=https://localhost:8443` を設定した。 |
+| Keycloak の TLS 終端 | `server.crt` と `server.key` を読み取り専用でマウントし、`KC_HTTPS_CERTIFICATE_FILE` と `KC_HTTPS_CERTIFICATE_KEY_FILE` で指定した。 |
+| SAML realm | [realm-saml.json](../../docker/keycloak/realm-saml.json) の `attributes.frontendUrl` を `http://localhost:8090` から `https://localhost:8443` に変更。旧手順書には、永続ボリュームの既存 realm に旧 URL が残り、Keycloak が `invalid_destination`（HTTP 400）を返した記録がある。既存 realm の実体にも同じ URL を反映した。 |
+| OIDC realm とクライアント | [realm-koiki.json](../../docker/keycloak/realm-koiki.json) は変更せず、`koiki-backend` と Authorization Code + PKCE（S256）を引き続き使用。公開 Issuer は Keycloak の hostname 設定で決まる。SAML クライアントの SP Entity ID と ACS も従来の HTTP の値を使用。 |
+| アプリの信頼ストア | [FastAPI](../../Dockerfile.unified) と [Next.js](../../frontend/Dockerfile.unified) の unified ビルドに `INCLUDE_LOCAL_IDP_CA` を追加。ローカル向けプロファイルで mkcert ルート CA を登録する。 |
 
-## 証明書 / CA の役割
+設定変更は `e65f646`、Windows と macOS の手順追記は `bb4eb32`。両 realm の初期 JSON では `sslRequired: "NONE"` のまま。unified 構成の IdP 側 HTTP リスナーを止める設定は、サーバーの `KC_HTTP_ENABLED=false`。realm 自体で HTTPS を必須にする試験を行う場合は、管理コンソールの **Realm settings → General → Require SSL → All requests** を別途設定する。［[Keycloak TLS 設定](https://www.keycloak.org/server/enabletls)・[hostname 設定](https://www.keycloak.org/server/hostname)］
 
-### 1. `nscacert.pem`
+## 3. 証明書と Docker ビルドの準備
 
-- 配置:
-  - `docker/certs/nscacert.pem`
-  - `frontend/docker/certs/nscacert.pem`
-- 用途:
-  - 社内ネットワーク環境で Docker build 中の `pip` / `npm` / `curl` が外部へ HTTPS 接続するための CA
-- 注意:
-  - これはローカル Keycloak 用ではありません
-  - 現在の Dockerfile では build 環境事情を優先して参照対象に残しています
+| ファイル | 用途と配置 |
+| --- | --- |
+| `server.crt`、`server.key` | Keycloak が提示する TLS 証明書と対応する秘密鍵。両方を `docker/keycloak/certs/` に置く。 |
+| `rootCA.pem` | TLS 証明書を発行した mkcert のルート CA 証明書。ホストに信頼登録し、公開証明書を `docker/certs/mkcert-rootCA.pem` と `frontend/docker/certs/mkcert-rootCA.pem` にコピーする。 |
+| `nscacert.pem` | 社内ネットワークの HTTPS 通信に用いる CA。現行 Dockerfile は `docker/certs/` と `frontend/docker/certs/` にあるこの正確な名前のファイルを必須としている。承認済みの社内 CA を用意する。社内 CA が不要な環境でファイルを入手できない場合は、手元のビルド定義でこの CA の登録を任意にしてから進める。 |
+| SAML IdP 署名証明書 | Keycloak が SAML レスポンスや Assertion に付けた XML 署名を SP が検証するための証明書。IdP メタデータから取得するか、静的設定の `SAML_IDP_X509_CERT` に設定する。 |
+| OIDC の JWKS | Keycloak が発行する ID トークンの署名を検証するための公開鍵セット。FastAPI は `SSO_JWKS_URI` から取得する。 |
 
-### 2. `mkcert` ルート CA
+SAN には TLS 接続に使うホスト名が必要。ブラウザ用に `localhost`、Compose 内の FastAPI 用に `keycloak` が必要で、従来の手順では `127.0.0.1` と `host.docker.internal` も含めた。名前解決と公開 URL の設定は別途必要なので、検証の入口には以下で示す `localhost` を使う。CA の秘密鍵 `rootCA-key.pem` は mkcert の管理ディレクトリ内で保管する。Git に追加せず、配布物や Docker ビルドコンテキストにも入れない。 [mkcert README](https://github.com/FiloSottile/mkcert#root-ca)
 
-- 取得元:
-  - `mkcert -CAROOT` で確認できるローカル PC 上の `rootCA.pem`
-- リポジトリ内の配置:
-  - `docker/certs/mkcert-rootCA.pem`
-  - `frontend/docker/certs/mkcert-rootCA.pem`
-- 用途:
-  - `mkcert` で発行した `server.crt` を app / frontend コンテナが信頼できるようにする
-- 注意:
-  - ローカル Keycloak HTTPS 専用
-  - AWS 向け `unified-prod-external-build` ではイメージに取り込まない
+社内 CA が不要な環境向けに Dockerfile を手元で調整する場合は、二つの `Dockerfile.unified` の `nscacert.pem` をコピーする処理をファイルが存在するときだけ実行する。FastAPI 側は `base` と `production` の両ステージ、Next.js 側は `base` が対象。mkcert ルート CA の登録処理と `update-ca-certificates` は引き続き実行する。
 
-### 3. Keycloak サーバー証明書
+### Windows PowerShell
 
-- 配置:
-  - `docker/keycloak/certs/server.crt`
-  - `docker/keycloak/certs/server.key`
-- 用途:
-  - ローカル Keycloak コンテナ自身の HTTPS 終端
-
-## PC 側の CA 設定
-
-ローカルブラウザで `https://localhost:8443` を警告なしで開くには、`mkcert` のローカル CA が端末側の trust store に入っている必要があります。
-
-### 確認 / 初期化
+Docker Desktop を起動し、mkcert をインストールした端末でリポジトリルートから実行する。すでに証明書がある場合は、再発行前に現在のファイルの用途を確認する。
 
 ```powershell
-mkcert -CAROOT
+New-Item -ItemType Directory -Force docker/keycloak/certs | Out-Null
 mkcert -install
+$mkcertRoot = (mkcert -CAROOT).Trim()
+mkcert -cert-file docker/keycloak/certs/server.crt -key-file docker/keycloak/certs/server.key localhost 127.0.0.1 keycloak host.docker.internal
+Copy-Item (Join-Path $mkcertRoot 'rootCA.pem') docker/certs/mkcert-rootCA.pem
+Copy-Item (Join-Path $mkcertRoot 'rootCA.pem') frontend/docker/certs/mkcert-rootCA.pem
 ```
 
-- `mkcert -install`
-  - Windows ではローカル trust store に `mkcert` のローカル CA を登録します
-  - macOS では Keychain に `mkcert` のローカル CA を登録します
-- これにより、ブラウザが `mkcert` 署名証明書を信頼できるようになります
-
-### macOS での実行例
-
-Homebrew を使っている場合は、未導入なら先に `mkcert` を入れます。
+### macOS
 
 ```bash
+# Homebrew を使う場合の初回インストール
 brew install mkcert
-```
-
-CA の保存先確認と trust store への登録は以下です。
-
-```bash
-mkcert -CAROOT
+mkdir -p docker/keycloak/certs
 mkcert -install
+mkcert_root="$(mkcert -CAROOT)"
+mkcert -cert-file docker/keycloak/certs/server.crt -key-file docker/keycloak/certs/server.key localhost 127.0.0.1 keycloak host.docker.internal
+cp "$mkcert_root/rootCA.pem" docker/certs/mkcert-rootCA.pem
+cp "$mkcert_root/rootCA.pem" frontend/docker/certs/mkcert-rootCA.pem
 ```
 
-`mkcert -install` 実行時に macOS の管理者パスワード入力を求められることがあります。
+Dockerfile でルート CA を OS の CA バンドルに登録する。FastAPI の HTTPX は `SSL_CERT_FILE`、Next.js の Node.js は `NODE_EXTRA_CA_CERTS` でそのバンドルを参照する。ブラウザにはホストの信頼設定が適用される。CA を差し替えたときは app と frontend を再ビルドし、サーバー証明書を差し替えたときは Keycloak を再作成して再確認する。 [HTTPX の環境変数](https://www.python-httpx.org/environment_variables/)
 
-## ローカル Keycloak HTTPS 証明書の作成
+## 4. KOIKI と Keycloak の設定をそろえる
 
-### 1. SAN を含む証明書を再発行
+PowerShell の `unified-prod` 系コマンドは `.env.production` をコンテナに渡す。このファイルは Git 管理外。初回は [OIDC と共通設定の雛形](../../.env.example)から作り、[SAML の雛形](../../.env.saml.example)から必要な項目を統合したうえで、以下の値に置き換える。DB はローカル Postgres（Compose の `db:5432`）に合わせ、`SSO_STATE_SIGNING_KEY`、`SAML_RELAY_STATE_SIGNING_KEY` とアプリの秘密値をローカル用に設定する。SSO ユーザーが未登録の環境では、ローカル用の自動作成設定と許可ドメイン、または既存ユーザーへの紐付けを確認する。unified の `dev` と `optimized` でも Keycloak は HTTPS なので、使う場合は `.env` に同じ IdP 設定を入れる。
 
-以下のホスト名で使えるようにします。
-
-- `localhost`
-- `127.0.0.1`
-- `keycloak`
-- `host.docker.internal`
-
-PowerShell の場合:
-
-```powershell
-mkcert `
-  -cert-file docker/keycloak/certs/server.crt `
-  -key-file docker/keycloak/certs/server.key `
-  localhost 127.0.0.1 keycloak host.docker.internal
-```
-
-macOS のシェルの場合:
-
-```bash
-mkcert \
-  -cert-file docker/keycloak/certs/server.crt \
-  -key-file docker/keycloak/certs/server.key \
-  localhost 127.0.0.1 keycloak host.docker.internal
-```
-
-### 2. `mkcert` のルート CA をリポジトリへコピー
-
-PowerShell の場合:
-
-```powershell
-Copy-Item "$env:LOCALAPPDATA\mkcert\rootCA.pem" "docker/certs/mkcert-rootCA.pem" -Force
-Copy-Item "$env:LOCALAPPDATA\mkcert\rootCA.pem" "frontend/docker/certs/mkcert-rootCA.pem" -Force
-```
-
-macOS のシェルの場合:
-
-```bash
-CAROOT="$(mkcert -CAROOT)"
-cp "$CAROOT/rootCA.pem" docker/certs/mkcert-rootCA.pem
-cp "$CAROOT/rootCA.pem" frontend/docker/certs/mkcert-rootCA.pem
-```
-
-意味:
-
-- app build 用に `docker/certs/mkcert-rootCA.pem`
-- frontend build 用に `frontend/docker/certs/mkcert-rootCA.pem`
-
-を置き、ローカル profile の build 時だけ trust store に入れます。
-
-## Keycloak コンテナへの証明書配置
-
-`docker-compose.unified.yml` で以下を Keycloak に mount しています。
-
-```yaml
-- ./docker/keycloak/certs/server.crt:/opt/keycloak/conf/server.crt:ro
-- ./docker/keycloak/certs/server.key:/opt/keycloak/conf/server.key:ro
-```
-
-また、Keycloak 側では以下を設定しています。
-
-```yaml
-KC_HTTP_ENABLED: "false"
-KC_HOSTNAME: https://localhost:8443
-KC_HTTPS_CERTIFICATE_FILE: /opt/keycloak/conf/server.crt
-KC_HTTPS_CERTIFICATE_KEY_FILE: /opt/keycloak/conf/server.key
-```
-
-意味:
-
-- `8443` の HTTPS のみを有効化する
-- 非標準 HTTPS ポートのため、`KC_HOSTNAME` に `https://localhost:8443` を明示する
-
-## `.env.production` のローカル Keycloak HTTPS 設定
-
-主な変更点:
-
-```env
+```dotenv
+SSO_CLIENT_ID=koiki-backend
 SSO_ISSUER_URL=https://localhost:8443/realms/koiki
 SSO_AUTHORIZATION_ENDPOINT=https://localhost:8443/realms/koiki/protocol/openid-connect/auth
 SSO_TOKEN_ENDPOINT=https://keycloak:8443/realms/koiki/protocol/openid-connect/token
 SSO_JWKS_URI=https://keycloak:8443/realms/koiki/protocol/openid-connect/certs
+SSO_DEFAULT_REDIRECT_URI=http://localhost:3000/sso/callback
+SSO_ALLOWED_REDIRECT_URIS=http://localhost:3000/sso/callback
+SSO_SIGNATURE_VALIDATION=true
 SSO_SKIP_SSL_VERIFY=false
 
 SAML_IDP_ENTITY_ID=https://localhost:8443/realms/koiki-saml
 SAML_IDP_SSO_URL=https://localhost:8443/realms/koiki-saml/protocol/saml
 SAML_IDP_SLS_URL=https://localhost:8443/realms/koiki-saml/protocol/saml
 SAML_IDP_METADATA_URL=https://keycloak:8443/realms/koiki-saml/protocol/saml/descriptor
+SAML_CERT_FETCH_STRATEGY=metadata
 SAML_SKIP_SSL_VERIFY=false
+SAML_SIGN_REQUESTS=false
+SAML_SIGN_RESPONSES=true
+SAML_SIGN_ASSERTIONS=true
+
+SAML_SP_ENTITY_ID=http://localhost:8000/api/v1/auth/saml/metadata
+SAML_SP_ACS_URL=http://localhost:8000/api/v1/auth/saml/acs
+SAML_SP_SLS_URL=http://localhost:8000/api/v1/auth/saml/sls
+SAML_DEFAULT_REDIRECT_URI=http://localhost:3000/auth/saml/callback
+SAML_ALLOWED_REDIRECT_URIS=http://localhost:3000/auth/saml/callback
 ```
 
-意味:
+- **OIDC**。Keycloak の `koiki` → **Clients → koiki-backend** で、クライアントシークレットと `SSO_CLIENT_SECRET` を一致させる。Standard Flow と PKCE S256 を確認し、Valid Redirect URIs に `http://localhost:3000/sso/callback` が許可されていることを確認する。雛形のワイルドカードでも一致するが、上のアプリ設定例は検証に使う URL だけを許可している。
+- **SAML**。Keycloak の `koiki-saml` のクライアント ID は `SAML_SP_ENTITY_ID` と同じ値。Valid Redirect URIs に `SAML_SP_ACS_URL` が必要。SLO を試す場合は、クライアントの Logout Service URL など使用するバインディングの設定を `SAML_SP_SLS_URL` と照合する。アプリの `SAML_DEFAULT_REDIRECT_URI` は ACS が処理を終えた後の画面 URL。SAML のクライアント設定の詳細は [SAML セットアップ](../saml/SAML_SETUP.md) を参照。
+- **公開識別子と内部接続**。OIDC の `iss` と SAML の IdP Entity ID は公開側の `localhost:8443`。FastAPI から Token・JWKS・メタデータを取得するときは Compose 内部の `keycloak:8443` を使う。このブランチではアプリ側で取得 URL を明示している。コンテナ内の `localhost` はそのコンテナ自身を指す。
+- **SAML メタデータ取得の試験**。上の例は `metadata` を指定しており、ログイン時の署名証明書取得に失敗すれば検知できる。ブランチで使用していた `auto` では、条件によって静的証明書にフォールバックする。固定証明書を使う試験は `static` と `SAML_IDP_X509_CERT` を使い、TLS によるメタデータ取得は別途確認する。 [SAML 証明書取得戦略](../saml/saml-certificate-strategies.md)
 
-- ブラウザが触る URL は `https://localhost:8443`
-- app コンテナが内部通信用に触る URL は `https://keycloak:8443`
+### 既存 realm があるとき
 
-## Dockerfile での CA 取り込み方針
+`--import-realm` は起動時に未作成の realm を取り込む。既存 realm があると JSON の変更は適用されない。ユーザーやクライアントを維持したまま移行するときは、以下の手順で保存済みの設定を更新する。 [Keycloak の realm インポート](https://www.keycloak.org/server/importExport#importing-a-realm-during-startup)
 
-### 現在の方針
+1. `https://localhost:8443/admin/` を開く。既存のローカル管理者でログインする。
+2. `koiki-saml` → **Realm settings → General → Frontend URL** に `https://localhost:8443` を設定して保存する。`koiki` にも HTTP の Frontend URL を手動設定していた場合は、同じ HTTPS URL に更新するか、欄を空にしてサーバーの `KC_HOSTNAME` を使う。
+3. 両 realm のクライアント設定と上のアプリ設定を照合する。Discovery の `issuer` と SAML メタデータの `entityID` や `Location` に旧 `http://localhost:8090` が残っていないことを確認する。
 
-- `nscacert.pem`
-  - 常に build context に含める
-  - 社内ネットワーク build に必要
-- `mkcert-rootCA.pem`
-  - ローカル Keycloak を使う profile のときだけ取り込む
+## 5. ビルド・起動と検証
 
-### build arg
-
-- `INCLUDE_LOCAL_IDP_CA=true`
-  - `dev` / `optimized` / `prod`
-- `INCLUDE_LOCAL_IDP_CA=false`
-  - `prod-external`
-
-### 関連ファイル
-
-- `Dockerfile.unified`
-- `frontend/Dockerfile.unified`
-- `docker-compose.unified.yml`
-
-## `unified-prod-build` と `unified-prod-external-build` の違い
-
-### `unified-prod-build`
-
-- `Keycloak` コンテナを使う
-- `INCLUDE_LOCAL_IDP_CA=true`
-- `mkcert-rootCA.pem` を app / frontend の trust store に入れる
-- ローカル Keycloak HTTPS の `OIDC` / `SAML` を検証できる
-
-### `unified-prod-external-build`
-
-- `Keycloak` コンテナを使わない
-- `INCLUDE_LOCAL_IDP_CA=false`
-- `mkcert-rootCA.pem` はイメージに入らない
-- `docker/keycloak/certs/server.crt` / `server.key` も runtime では使われない
-- AWS 向けの外部 IdP 連携イメージとして扱う
-
-注意:
-
-- 現在の実装では `nscacert.pem` は残ります
-- これは「社内ネットワークで build が成立すること」を優先したためです
-- もし将来的に「AWS 向け final image から社内 CA も外したい」なら、build stage と runtime stage の分離を追加で行います
-
-## 既存 Keycloak realm がある場合の注意
-
-`Keycloak` は `--import-realm` で起動していますが、既存 realm がある場合は `IGNORE_EXISTING` で import が skip されます。
-
-そのため、`realm-saml.json` を修正しても既存 realm には自動反映されません。
-
-### 起きた問題
-
-- `koiki-saml` realm の `frontendUrl` が `http://localhost:8090` のまま残っていた
-- 結果として SAML ログイン時に Keycloak が `invalid_destination` を返し、ブラウザで `400 Bad Request` になった
-
-### 対応
-
-1. import 元ファイルを修正
-
-```json
-"attributes": {
-  "frontendUrl": "https://localhost:8443"
-}
-```
-
-対象:
-
-- `docker/keycloak/realm-saml.json`
-
-2. 既存 realm の実体も更新
-
-app コンテナから Keycloak 管理 API を叩いて反映できます。
+同じ端末で別の KOIKI Compose 構成を動かしている場合は、切り替え元の構成を停止する。ホスト上のポートが重複し、同じ Compose プロジェクト名を使う場合は `keycloak_data` も共有される。PowerShell の例を以下に示す。macOS では先に `export ENV_FILE=.env.production` を実行し、同じ引数で `bash start-docker.sh` を使う。
 
 ```powershell
-docker exec koiki_app_prod_unified python -c "
-import httpx
-base='https://keycloak:8443'
-token=httpx.post(
-    base + '/realms/master/protocol/openid-connect/token',
-    data={
-        'grant_type':'password',
-        'client_id':'admin-cli',
-        'username':'admin',
-        'password':'admin',
-    },
-    timeout=30.0,
-).json()['access_token']
-headers={'Authorization': f'Bearer {token}'}
-client=httpx.Client(base_url=base, headers=headers, timeout=30.0)
-realm=client.get('/admin/realms/koiki-saml').json()
-realm.setdefault('attributes', {})['frontendUrl']='https://localhost:8443'
-resp=client.put('/admin/realms/koiki-saml', json=realm)
-print(resp.status_code)
-"
-```
-
-別案:
-
-- 既存 `keycloak_data` volume を消して初期化し、realm を再 import する
-
-## ローカル検証コマンド
-
-### 1. build / 起動
-
-```powershell
+$env:ENV_FILE = '.env.production'
 .\start-docker.ps1 unified-prod-build
 .\start-docker.ps1 unified-prod
+docker compose -f docker-compose.unified.yml --profile prod ps
+docker compose -f docker-compose.unified.yml --profile prod logs --tail 100 keycloak
 ```
 
-### 2. container 状態
+Keycloak の Compose ヘルスチェックは管理ポート `9000` の TCP 待受を確認する。IdP の証明書検証とプロトコルの確認は、以下の順に実施する。macOS では `curl.exe` を `curl` に読み替える。
+
+### 5.1 ホストから HTTPS と公開 URL を確認する
 
 ```powershell
-docker ps --filter "name=osskk_keycloak_unified" --filter "name=koiki_app_prod_unified"
+curl.exe -fsS --cacert docker/certs/mkcert-rootCA.pem https://localhost:8443/realms/koiki/.well-known/openid-configuration
+curl.exe -fsS --cacert docker/certs/mkcert-rootCA.pem https://localhost:8443/realms/koiki-saml/protocol/saml/descriptor
 ```
 
-### 3. health 確認
+- 管理コンソールをブラウザで開き、証明書の警告が出ないことを確認する。上の curl は指定した CA での信頼を確認し、ブラウザは端末の信頼ストアを確認する。
+- Discovery の `issuer` が `https://localhost:8443/realms/koiki`、`authorization_endpoint` が同じ公開ホストであることを確認する。
+- XML の `entityID` が `https://localhost:8443/realms/koiki-saml` で、`SingleSignOnService` と、使用する場合は `SingleLogoutService` の `Location` が公開 HTTPS URL であることを確認する。
+
+Windows の Schannel 版 curl で `the revocation status is unknown` が出る場合は、Node.js に mkcert の公開 CA を渡して同じ URL を確認できる。Node.js の既定の証明書・ホスト名検証を有効にして取得する。
 
 ```powershell
-curl.exe -s http://localhost:8000/api/v1/auth/sso/health
-curl.exe -s http://localhost:8000/api/v1/auth/saml/health
+$env:NODE_EXTRA_CA_CERTS = (Resolve-Path 'docker/certs/mkcert-rootCA.pem').Path
+@'
+async function main() {
+  const base = 'https://localhost:8443/realms/';
+  for (const path of [
+    'koiki/.well-known/openid-configuration',
+    'koiki-saml/protocol/saml/descriptor',
+  ]) {
+    const response = await fetch(base + path);
+    if (!response.ok) throw new Error(path + ': HTTP ' + response.status);
+    console.log(await response.text());
+  }
+}
+main().catch(error => {
+  console.error(error.cause ?? error);
+  process.exitCode = 1;
+});
+'@ | node
 ```
 
-期待:
-
-- `jwks_accessible: true`
-- `status: healthy`
-
-### 4. Keycloak metadata 確認
+### 5.2 FastAPI コンテナから TLS 検証付きで取得する
 
 ```powershell
-docker exec koiki_app_prod_unified sh -lc "curl -sk https://keycloak:8443/realms/koiki-saml/protocol/saml/descriptor | head -c 800"
+docker compose -f docker-compose.unified.yml --profile prod exec -T app-prod python -c "import httpx, os; r = httpx.get(os.environ['SSO_JWKS_URI'], timeout=10); r.raise_for_status(); assert r.json()['keys']; print('JWKS OK')"
+docker compose -f docker-compose.unified.yml --profile prod exec -T app-prod python -c "import httpx, os; from lxml import etree; r = httpx.get(os.environ['SAML_IDP_METADATA_URL'], timeout=10); r.raise_for_status(); root = etree.fromstring(r.content); assert root.get('entityID') == os.environ['SAML_IDP_ENTITY_ID']; print(root.get('entityID'))"
+curl.exe -fsS http://localhost:8000/api/v1/auth/sso/health
+curl.exe -fsS http://localhost:8000/api/v1/auth/saml/health
 ```
 
-期待:
+OIDC は `settings_valid: true`、`skip_ssl_verify: false`、`jwks_accessible: true` を確認する。`overall_status` の判定には JWKS の到達可否が含まれない。起動直後に `jwks_accessible: false` が出たら、Keycloak の Discovery が応答するまで待って再確認する。SAML ヘルスチェックは設定とライブラリ可用性の確認に使う。現行実装の `idp_metadata_accessible` は通信を実行せずに設定されるため、HTTPS 疎通の証跡には上のコンテナ内取得結果を使う。curl の `-k` やアプリの `*_SKIP_SSL_VERIFY=true` を使わずに確認する。
 
-- `entityID="https://localhost:8443/realms/koiki-saml"` を含む
+### 5.3 ブラウザから OIDC と SAML を個別に通す
 
-### 5. ブラウザ確認
+`http://localhost:3000` を開く。セッションの影響を避けたい場合は、プロトコルごとに新しいプライベートウィンドウで開始する。テストユーザーの初期パスワードは対応する realm JSON を参照する。
 
-- `OIDC` ログイン成功
-- `SAML` ログイン成功
+| 確認 | 操作と合格条件 |
+| --- | --- |
+| OIDC | **SSO Sign In** から `koiki` の HTTPS ログイン画面に遷移し、`sso-user` でログインする。ブラウザが `/sso/callback` に戻り、バックエンドが HTTPS でコードを交換し、Issuer・署名等の検証後に KOIKI でログイン済みになる。 |
+| SAML | **SAML Sign In** から `koiki-saml` の HTTPS ログイン画面に遷移し、`saml-user` でログインする。ブラウザが API の `/api/v1/auth/saml/acs` へ `SAMLResponse` を POST し、署名・送信先などの検証を経て `/auth/saml/callback` へ戻り、KOIKI でログイン済みになる。 |
+| SAML SLO が対象の場合 | SLO を開始し、IdP のログアウト URL と SP の SLS が想定どおり呼ばれ、要件どおりにセッションが終了することを確認する。 |
 
-## AWS 向け build の確認
+ログインの判定には HTTP ステータスと画面遷移を記録し、認可コード、トークン、`SAMLResponse`、ログインチケット、Cookie の値は証跡から除く。終了時は `.\start-docker.ps1 unified-prod-down` で停止できる。
 
-### build
+### 5.4 実ログインの検証記録（2026年11月23日）
+
+Windows の Docker Desktop 上で、`prod` 構成を別の Compose プロジェクトに起動した。Keycloak 26.3.5 に新規ボリュームから両 realm をインポートし、KOIKI の既存ビルド済みイメージを使用した。テスト用 Chromium の信頼ストアに mkcert の公開ルート CA を登録した。FastAPI では OIDC／SAML とも TLS 検証を有効にし、SAML の署名証明書は `metadata` 戦略で取得した。
+
+| 確認 | 結果 |
+| --- | --- |
+| HTTPS と公開 URL | ホストから OIDC Discovery と SAML メタデータを取得し、Issuer・Entity ID・SSO／SLO の広告 URL が公開側の `https://localhost:8443` を使用することを確認した。FastAPI コンテナからも内部 HTTPS URL 経由で JWKS とメタデータを取得できた。 |
+| OIDC 実ログイン | `sso-user` で Keycloak にログインし、`/sso/callback` に復帰。`POST /api/sso/login` が HTTP 200 を返し、ダッシュボードへ到達した。`GET /api/auth/me` が HTTP 200 を返し、ログインしたテストユーザーを確認した。 |
+| SAML 実ログイン | `saml-user` で Keycloak にログインし、`POST /api/v1/auth/saml/acs` が HTTP 303 を返した。`/auth/saml/callback` に復帰し、`POST /api/saml/login` が HTTP 200 を返した後、ダッシュボードへ到達した。`GET /api/auth/me` が HTTP 200 を返し、ログインしたテストユーザーを確認した。 |
+
+今回の実ログインは IdP 側の HTTPS 構成で実施した。SAML SLO の実行と、KOIKI 側の ACS／コールバックも HTTPS にした構成は未検証。
+
+## 6. 症状から確認箇所を特定する
+
+| 症状 | 確認箇所・対応 |
+| --- | --- |
+| Keycloak が起動しない | Keycloak ログで、証明書・秘密鍵のパス、ファイルとしてマウントされているか、読み取り権限、証明書と秘密鍵の対応、8443／9000 の競合を確認する。 |
+| ホストで証明書警告が出る | ブラウザの信頼ストア、証明書の有効期限、SAN の `localhost`、起動中の Keycloak が提示する証明書を確認する。 |
+| FastAPI だけ `CERTIFICATE_VERIFY_FAILED` | `keycloak` が SAN にあるか、サーバー証明書を発行した CA と `mkcert-rootCA.pem` が一致するか、app の CA バンドルが再ビルドされたかを確認する。プロキシを設定した環境では `NO_PROXY` に `keycloak` が必要か確認する。 |
+| OIDC `invalid_redirect_uri` | ブラウザが送った `redirect_uri`、Keycloak の Valid Redirect URIs、`SSO_ALLOWED_REDIRECT_URIS` を照合する。コード交換にも同じ `redirect_uri` を渡す。 |
+| OIDC の Issuer 不一致 | Discovery が示す `issuer` と `SSO_ISSUER_URL` を比較し、realm の Frontend URL と `KC_HOSTNAME` を確認する。 |
+| SAML が Keycloak 側で `invalid_destination` | AuthnRequest の Destination と IdP メタデータの SSO URL を照合する。旧 URL が出た場合は永続 realm の `Frontend URL` と `SAML_IDP_SSO_URL` を見直す。 |
+| SAML が KOIKI の ACS で失敗 | Keycloak クライアント ID／SP Entity ID、レスポンスの Destination／Recipient、ACS の公開 URL、IdP の署名証明書を確認する。Dynamic metadata 利用時は [コンテナ内での取得](#52-fastapi-コンテナから-tls-検証付きで取得する)も確認する。 |
+| SSO は戻るがアプリに入れない | 許可ドメイン、必須属性、ユーザー登録・紐付け、アプリログを確認する。SAML のユーザーテーブル経路は [SAML E2E ガイド](../saml/SAML_USER_TABLE_E2E_SETUP.md)を参照する。 |
+
+## 7. KOIKI 側も HTTPS にする場合
+
+外部 IdP が HTTPS の redirect URI／ACS を求める場合や、Secure Cookie、SAML のクロスサイト POST、HTTPS 画面からの API 呼び出しを確認するときは、画面と API を HTTPS で公開する。以下は追加構成の例で、既存の unified Compose にこのプロキシ設定は含まれていない。
+
+1. 例えば `https://app.koiki.test` と `https://api.koiki.test` を決め、ホスト上でプロキシへ名前解決できるようにする。両方を SAN に含む mkcert 証明書を発行し、ローカルのリバースプロキシで TLS を終端する。画面を frontend の 3000、API を FastAPI の 8000 に転送する。プロキシで公開ホストと HTTPS スキームを正しく伝え、指定したプロキシからの転送ヘッダーだけをアプリで信頼する。
+2. OIDC は `https://app.koiki.test/sso/callback` を Keycloak の有効な Redirect URI とアプリの `SSO_DEFAULT_REDIRECT_URI`、`SSO_ALLOWED_REDIRECT_URIS` に登録する。IdP の公開 URL を維持する場合、OIDC Issuer はそのまま使う。
+3. SAML は ACS を `https://api.koiki.test/api/v1/auth/saml/acs`、SLS を `https://api.koiki.test/api/v1/auth/saml/sls` に設定する。Keycloak の ACS 許可設定や使用する SLO の URL を更新し、画面への戻り先も `https://app.koiki.test/auth/saml/callback` にそろえる。SP Entity ID は合意済みの識別子を使う。新しい HTTPS メタデータ URL を Entity ID に採用する場合は、Keycloak クライアント ID と `SAML_SP_ENTITY_ID` の両方を更新し、SP メタデータを再確認する。
+4. フロントエンドでビルドに使う `frontend/.env.docker` の `NEXT_PUBLIC_API_URL` を公開 API の HTTPS URL に設定し、環境変数の上書きも確認する。FastAPI の `BACKEND_CORS_ORIGINS` に HTTPS の画面 Origin を設定し、Next.js を再ビルドする。ブラウザで HTTPS コールバックと ACS の POST が成功すること、Mixed Content がないこと、使用する Cookie の Secure／SameSite と CSRF 処理が想定どおりであることを確認する。
+
+既存 HTTP 版 Keycloak の前にプロキシを置いて HTTPS 化する方法もある。Keycloak の公開 hostname を HTTPS の完全な URL に設定し、プロキシが転送ヘッダーを上書きし、Keycloak に対応する `KC_PROXY_HEADERS` を設定する。プロキシから Keycloak を HTTP にする方式では `KC_HTTP_ENABLED=true` が必要で、その HTTP ポートはプロキシが到達できる範囲に限定する。FastAPI が TLS 検証付きで IdP に到達することも対象なら、FastAPI の Token・JWKS・メタデータ取得を信頼済み HTTPS プロキシ経由にするか、Keycloak まで TLS を再暗号化する。 [Keycloak のリバースプロキシ設定](https://www.keycloak.org/server/reverseproxy)
+
+## 8. 外部 IdP／AWS 向けビルド
+
+`unified-prod-external-build` は外部 DB と外部 IdP（当時の想定は HENNGE）を使うイメージをビルドする。Compose の `prod-external` にはローカル Keycloak と Postgres が含まれず、`INCLUDE_LOCAL_IDP_CA=false` により mkcert CA を OS の信頼ストアに登録しない。ただし、現行の両 Dockerfile は `docker/certs/` 全体を `/tmp/build-certs/` にコピーする。このため、**ビルド元に `mkcert-rootCA.pem` があると、信頼ストアに未登録でも PEM ファイル自体が最終イメージに残る**。
+
+外部向けにローカル CA を含めない場合は、ローカル向けと別のビルドコンテキストを使い、両方の `docker/certs/` に `mkcert-rootCA.pem` を置かずにビルドする。Keycloak のサーバー証明書と秘密鍵もそのコンテキストに置かない。`nscacert.pem` は現行 Dockerfile の必須入力で、このビルドでも信頼ストアに登録される。社内 CA を配布イメージから除く要件がある場合は、ビルド中の依存取得とランタイムの信頼設定を Dockerfile で分離する必要がある。
 
 ```powershell
 .\start-docker.ps1 unified-prod-external-build
 ```
 
-### 意味
-
-- `Keycloak` コンテナなし
-- `mkcert` ルート CA なし
-- 外部 `IdP` 連携向け
-
-## 影響を受ける主なファイル
-
-- `docker/keycloak/certs/server.crt`
-- `docker/keycloak/certs/server.key`
-- `docker/certs/mkcert-rootCA.pem`
-- `frontend/docker/certs/mkcert-rootCA.pem`
-- `docker/certs/nscacert.pem`
-- `frontend/docker/certs/nscacert.pem`
-- `.env.production`
-- `docker-compose.unified.yml`
-- `Dockerfile.unified`
-- `frontend/Dockerfile.unified`
-- `docker/keycloak/realm-saml.json`
-
-## 補足
-
-- ローカル Keycloak HTTPS 用の `server.crt` / `server.key` は開発用途です
-- AWS 本番では `HENNGE` を外部 IdP として利用する前提のため、`unified-prod-external-build` 側にローカル Keycloak 用 CA を持ち込まない設計にしています
-- `nscacert.pem` は「社内ネットワーク build の成立」のために残しています
+配布前に各最終イメージで `/tmp/build-certs/mkcert-rootCA.pem` と `/usr/local/share/ca-certificates/mkcert-rootCA.crt` が存在しないことを確認する。外部向けの実行設定には、外部 DB と実際の IdP の Issuer・各エンドポイント・検証鍵、公開 redirect URI／ACS、シークレットを環境に合わせて設定する。 [Docker セットアップ](../../DOCKER_SETUP.md)
