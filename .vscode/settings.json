@@ -1,5 +1,4 @@
 {
-    "python.defaultInterpreterPath": ".venv/Scripts/python.exe",
     "python.analysis.extraPaths": [
         "${workspaceFolder}/app",
         "${workspaceFolder}/components/libkoiki/src",
